@@ -172,115 +172,109 @@ class CaptureAction implements ActionInterface, GatewayAwareInterface
         $this->gateway->execute($obtainNonce);
 
         if (!$model->offsetExists('status')) {
-            $model['status']               = 'failed';
-            $model['transactionReference'] = 'test';
-            $model['result']               = 'result';
+            try {
+                $model['status']               = 'failed';
+                $model['transactionReference'] = 'test';
+                $model['result']               = 'result';
 
-            $client = new \Square\SquareClient(
-                token: $this->config['access_token'],
-                options: [
-                    'baseUrl' => $this->config['sandbox'] ? \Square\Environments::Sandbox->value : \Square\Environments::Production->value,
-                ]
-            );
+                $client = new \Square\SquareClient(
+                    token: $this->config['access_token'],
+                    options: [
+                        'baseUrl' => $this->config['sandbox'] ? \Square\Environments::Sandbox->value : \Square\Environments::Production->value,
+                    ]
+                );
 
-            $amount_money = new \Square\Types\Money();
-            $amount_money->setAmount(round($model['amount'] * 100));
-            $amount_money->setCurrency($model['currency']);
+                $amount_money = new \Square\Types\Money();
+                $amount_money->setAmount(round($model['amount'] * 100));
+                $amount_money->setCurrency($model['currency']);
 
-            $app_fee_money = new \Square\Types\Money();
-            $app_fee_money->setAmount(round(($model['app_fee'] ?? 0) * 100));
-            $app_fee_money->setCurrency($model['currency']);
+                $app_fee_money = new \Square\Types\Money();
+                $app_fee_money->setAmount(round(($model['app_fee'] ?? 0) * 100));
+                $app_fee_money->setCurrency($model['currency']);
 
-            $body = new \Square\Payments\Requests\CreatePaymentRequest([
-                'sourceId'       => $model['nonce'],
-                'idempotencyKey' => $request->getToken()->getHash(),
-                'amountMoney'    => $amount_money,
-                'appFeeMoney'    => $app_fee_money,
-            ]);
-
-            $item_name      = $model['square_item_name']  ?? false;
-            $line_items     = $model['square_line_items'] ?? [];
-            $order_discount = $model['square_discount']   ?? 0;
-
-            if ($item_name) {
-                $line_items[] = [
-                    'name'   => $item_name,
-                    'qty'    => 1,
-                    'amount' => $model['amount'],
-                ];
-            }
-
-            if ($line_items) {
-                // Add Order
-                $order = new \Square\Types\Order([
-                    'locationId' => $model['location_id'],
+                $body = new \Square\Payments\Requests\CreatePaymentRequest([
+                    'sourceId'       => $model['nonce'],
+                    'idempotencyKey' => $request->getToken()->getHash(),
+                    'amountMoney'    => $amount_money,
+                    'appFeeMoney'    => $app_fee_money,
                 ]);
-                $order_line_items = [];
 
-                foreach ($line_items as $line_item) {
-                    $order_line_item = new \Square\Types\OrderLineItem([
-                        'quantity' => $line_item['qty'],
+                $item_name      = $model['square_item_name']  ?? false;
+                $line_items     = $model['square_line_items'] ?? [];
+                $order_discount = $model['square_discount']   ?? 0;
+
+                if ($item_name) {
+                    $line_items[] = [
+                        'name'   => $item_name,
+                        'qty'    => 1,
+                        'amount' => $model['amount'],
+                    ];
+                }
+
+                if ($line_items) {
+                    // Add Order
+                    $order = new \Square\Types\Order([
+                        'locationId' => $model['location_id'],
                     ]);
-                    $order_line_item->setCatalogObjectId($this->getSquareCatalogueObject($client, $line_item['name']));
+                    $order_line_items = [];
 
-                    $line_amount_money = new \Square\Types\Money();
-                    $line_amount_money->setAmount(round($line_item['amount'] * 100));
-                    $line_amount_money->setCurrency($model['currency']);
-                    $order_line_item->setBasePriceMoney($line_amount_money);
+                    foreach ($line_items as $line_item) {
+                        if ($line_item['amount'] < 0) {
+                            $order_discount += abs($line_item['amount']);
+                        } else {
+                            $order_line_item = new \Square\Types\OrderLineItem([
+                                'quantity' => $line_item['qty'],
+                            ]);
+                            $order_line_item->setCatalogObjectId($this->getSquareCatalogueObject($client, $line_item['name']));
 
-                    if ($line_item['note'] ?? '') {
-                        $order_line_item->setNote($line_item['note']);
+                            $line_amount_money = new \Square\Types\Money();
+                            $line_amount_money->setAmount(round($line_item['amount'] * 100));
+                            $line_amount_money->setCurrency($model['currency']);
+                            $order_line_item->setBasePriceMoney($line_amount_money);
+
+                            if ($line_item['note'] ?? '') {
+                                $order_line_item->setNote($line_item['note']);
+                            }
+
+                            $order_line_items[] = $order_line_item;
+                        }
+                    }
+                    $order->setLineItems($order_line_items);
+
+                    if (isset($model['customer'])) {
+                        $order->setCustomerId($this->getSquareCustomer($client, $model['customer']));
                     }
 
-                    $order_line_items[] = $order_line_item;
-                }
-                $order->setLineItems($order_line_items);
+                    if ($order_discount) {
+                        $discount_amount_money = new \Square\Types\Money();
+                        $discount_amount_money->setAmount(round($order_discount * 100));
+                        $discount_amount_money->setCurrency($model['currency']);
+                        $order_line_item_discount = new \Square\Types\OrderLineItemDiscount();
+                        $order_line_item_discount->setUid('discount');
+                        $order_line_item_discount->setName('Discount');
+                        $order_line_item_discount->setAmountMoney($discount_amount_money);
+                        $order_line_item_discount->setScope('ORDER');
+                        $order->setDiscounts([$order_line_item_discount]);
+                    }
 
-                if (isset($model['customer'])) {
-                    $order->setCustomerId($this->getSquareCustomer($client, $model['customer']));
-                }
+                    $orderbody = new \Square\Types\CreateOrderRequest();
+                    $orderbody->setOrder($order);
+                    $orderbody->setIdempotencyKey(uniqid());
 
-                if ($order_discount) {
-                    $discount_amount_money = new \Square\Types\Money();
-                    $discount_amount_money->setAmount(round($order_discount * 100));
-                    $discount_amount_money->setCurrency($model['currency']);
-                    $order_line_item_discount = new \Square\Types\OrderLineItemDiscount();
-                    $order_line_item_discount->setUid('discount');
-                    $order_line_item_discount->setName('Discount');
-                    $order_line_item_discount->setAmountMoney($discount_amount_money);
-                    $order_line_item_discount->setScope('ORDER');
-                    $order->setDiscounts([$order_line_item_discount]);
-                }
-
-                $orderbody = new \Square\Types\CreateOrderRequest();
-                $orderbody->setOrder($order);
-                $orderbody->setIdempotencyKey(uniqid());
-
-                try {
                     $order_api_response = $client->orders->create($orderbody);
                     $order_id           = $order_api_response->getOrder()->getId();
-                } catch (\Square\Exceptions\SquareApiException $e) {
-                    $model['status'] = 'failed';
-                    $model['error']  = 'failed';
-
-                    foreach ($e->getErrors() as $error) {
-                        $model['error'] = $error->getDetail();
+                    if ($order_id) {
+                        $body->setOrderId($order_id);
                     }
                 }
 
-                if ($order_id) {
-                    $body->setOrderId($order_id);
-                }
-            }
+                $body->setAutocomplete(true);
+                $body->setVerificationToken($model['verificationToken']);
+                $body->setCustomerId($model['customer_id'] ?? null);
+                $body->setLocationId($model['location_id']);
+                $body->setReferenceId($model['reference_id'] ?? null);
+                $body->setNote($model['description']);
 
-            $body->setAutocomplete(true);
-            $body->setVerificationToken($model['verificationToken']);
-            $body->setCustomerId($model['customer_id'] ?? null);
-            $body->setLocationId($model['location_id']);
-            $body->setReferenceId($model['reference_id'] ?? null);
-            $body->setNote($model['description']);
-
-            try {
                 $api_response                  = $client->payments->create($body);
                 $resultPayment                 = $api_response->getPayment();
                 $model['status']               = 'success';
